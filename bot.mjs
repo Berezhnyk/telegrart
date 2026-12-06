@@ -13,6 +13,12 @@ if (!TOKEN) {
   process.exit(1);
 }
 
+// Prefix error/warning lines with a timestamp so the pm2 error log shows when things happened.
+for (const level of ['error', 'warn']) {
+  const orig = console[level].bind(console);
+  console[level] = (...args) => orig(new Date().toISOString(), ...args);
+}
+
 const widget = await buildWidget();
 console.log(`widget: ${widget.raw} bytes raw, ${widget.packed}/4096 compressed`);
 
@@ -50,15 +56,25 @@ const CAPTION = 'Tap a cell to paint · shapes: tap start, then end · ➤ Send 
 // Lets people start a new canvas without typing, so the phone keyboard never opens.
 const NEW_BUTTON = { inline_keyboard: [[{ text: '🎨 New canvas', callback_data: 'new' }]] };
 
-async function newCanvas(chatId) {
-  try {
-    await api('sendWidget', { chat_id: chatId, html: widget.html, allow_queries: true, caption: CAPTION, reply_markup: NEW_BUTTON });
-  } catch (e) {
-    console.error(e.message);
-    await api('sendMessage', {
-      chat_id: chatId,
-      text: `Couldn't create a canvas: ${e.message.replace(/^\w+: /, '')}\n(Widgets currently work only in a private chat with the bot.)`,
+async function newCanvas(chat) {
+  // Telegram allows widgets only in a private chat with the bot, so don't try elsewhere.
+  if (chat.type !== 'private') {
+    return api('sendMessage', {
+      chat_id: chat.id,
+      text: 'Canvases work only in a private chat with me. Open it here:',
+      reply_markup: { inline_keyboard: [[{ text: '🎨 Draw in private chat', url: `https://t.me/${me.username}?start=new` }]] },
     });
+  }
+  try {
+    await api('sendWidget', { chat_id: chat.id, html: widget.html, allow_queries: true, caption: CAPTION, reply_markup: NEW_BUTTON });
+  } catch (e) {
+    console.error(`${e.message} (chat ${chat.id}, type ${chat.type})`);
+    // Since 2026-11-13 Telegram refuses widgets from general bots, even in private chats:
+    // https://github.com/tdlib/telegram-bot-api/issues/947
+    const text = e.message.includes('INPUT_MEDIA_WIDGET_NOT_ALLOWED')
+      ? 'Telegram has paused widgets for bots, so canvases are unavailable for now. Try /new again later.'
+      : `Couldn't create a canvas: Telegram said "${e.message.replace(/^\w+: /, '')}".`;
+    await api('sendMessage', { chat_id: chat.id, text });
   }
 }
 
@@ -66,9 +82,9 @@ async function onMessage(m) {
   const cmd = (m.text || '').split(/[\s@]/)[0];
   if (cmd === '/start') {
     await api('sendMessage', { chat_id: m.chat.id, text: '🎨 Hi! I make pixel-art canvases that live right in the chat. Use /new any time for a fresh one.' });
-    return newCanvas(m.chat.id);
+    return newCanvas(m.chat);
   }
-  if (cmd === '/new') return newCanvas(m.chat.id);
+  if (cmd === '/new') return newCanvas(m.chat);
   if (m.chat.type === 'private') await api('sendMessage', { chat_id: m.chat.id, text: 'Send /new to get a fresh canvas.' });
 }
 
@@ -111,7 +127,7 @@ async function onWidgetQuery(q) {
 async function onCallbackQuery(cq) {
   // Answer right away so the button stops showing its loading spinner.
   await api('answerCallbackQuery', { callback_query_id: cq.id }).catch(() => {});
-  if (cq.data === 'new') await newCanvas(cq.message?.chat?.id ?? cq.from.id);
+  if (cq.data === 'new') await newCanvas(cq.message?.chat ?? { id: cq.from.id, type: 'private' });
 }
 
 async function handle(u) {
